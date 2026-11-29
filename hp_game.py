@@ -1,29 +1,41 @@
-"""Laser Battle Bots – 2 Raspberry Pi'er med Sense HAT.
+"""Laser Battle Bots – User Stories 9 and 10 (2 Raspberry Pi + Sense HAT).
 
-Paa hver Pi (erst at IP med modstanderens):
-    python3 hp_game.py --peer 192.168.1.102
+Player 1 is the host and owns the shared game state.
+Player 2 connects to Player 1 over TCP. Both displays and joysticks work.
 
-Tryk Sense HAT-joysticket IND (middle): send et skud til den anden Pi.
-Den anden Pi mister praecis 1 HP, og dens eget display opdateres.
-Ved 0 HP: taberen viser DEATH, vinderen viser WINNER.
+Player 1 (192.168.14.51):
+    python3 hp_game.py --player 1
+Player 2 (192.168.14.53):
+    python3 hp_game.py --player 2 --peer 192.168.14.51
 
-Uden --peer koerer gammel demotilstand:
-    python3 hp_game.py
-    MIDT: din egen Pi mister 1 HP; OP: simuler modstanderens doed.
+Middle joystick button:
+    Lobby: READY (both must ready up)
+    Playing: shoot other player (-1 HP on opponent)
+    After WINNER/LOSER finishes scrolling: READY for the next match
 
-Netvaerk: TCP port 5005. Begge Pi'er skal kunne naa hinanden.
+The host sends countdown timing, so both clients show 3, 2, 1, GO
+using an estimated clock offset (no synchronized wall clocks needed).
+Requires sense_hat on the Raspberry Pi; pure game/network logic is testable on PCs.
 """
 
 import argparse
+import json
+import math
 import socket
 import socketserver
 import threading
 import time
+import uuid
 
 MAX_HP = 10
 PORT = 5005
+ANNOUNCE_SECONDS = 1.2    # Brief READY acknowledgement before countdown
+COUNTDOWN_SECONDS = 3.0
+GO_DISPLAY_SECONDS = 0.9
+RESULT_SECONDS = 3.2      # Enough time for WINNER/LOSER to scroll once
+POLL_SECONDS = 0.20
+DEBOUNCE_SECONDS = 0.25
 
-# Tal, der passer paa Sense HAT's 8x8-display.
 DIGITS = {
     "0": ("111", "101", "101", "101", "111"),
     "1": ("010", "110", "010", "010", "111"),
@@ -37,66 +49,145 @@ DIGITS = {
     "9": ("111", "101", "111", "001", "111"),
 }
 
+# Compact 3x5 font: custom, non-blocking scroll on the Sense HAT.
+# This allows joystick presses and countdown transitions even while text scrolls.
+FONT = {
+    " ": ("000",) * 5,
+    "A": ("010", "101", "111", "101", "101"),
+    "B": ("110", "101", "110", "101", "110"),
+    "C": ("011", "100", "100", "100", "011"),
+    "D": ("110", "101", "101", "101", "110"),
+    "E": ("111", "100", "110", "100", "111"),
+    "F": ("111", "100", "110", "100", "100"),
+    "G": ("011", "100", "101", "101", "011"),
+    "H": ("101", "101", "111", "101", "101"),
+    "I": ("111", "010", "010", "010", "111"),
+    "J": ("001", "001", "001", "101", "010"),
+    "K": ("101", "101", "110", "101", "101"),
+    "L": ("100", "100", "100", "100", "111"),
+    "M": ("101", "111", "111", "101", "101"),
+    "N": ("101", "111", "111", "111", "101"),
+    "O": ("010", "101", "101", "101", "010"),
+    "P": ("110", "101", "110", "100", "100"),
+    "Q": ("010", "101", "101", "011", "001"),
+    "R": ("110", "101", "110", "101", "101"),
+    "S": ("011", "100", "010", "001", "110"),
+    "T": ("111", "010", "010", "010", "010"),
+    "U": ("101", "101", "101", "101", "111"),
+    "V": ("101", "101", "101", "101", "010"),
+    "W": ("101", "101", "111", "111", "101"),
+    "X": ("101", "101", "010", "101", "101"),
+    "Y": ("101", "101", "010", "010", "010"),
+    "Z": ("111", "001", "010", "100", "111"),
+    "!": ("010", "010", "010", "000", "010"),
+    ":": ("000", "010", "000", "010", "000"),
+    "-": ("000", "000", "111", "000", "000"),
+}
+FONT.update(DIGITS)
+
 
 class GameState:
-    """Traad-sikker HP-logik. Et gyldigt HIT fjerner kun 1 HP."""
+    """Authoritative, thread-safe match: Player 1 owns this object."""
 
-    def __init__(self):
-        self.hp = MAX_HP
-        self.opponent_hp = None
+    def __init__(self, clock=None):
+        self.clock = clock or time.monotonic
         self._lock = threading.Lock()
+        self.round_id = 1
+        self.phase = "LOBBY"      # LOBBY / COUNTDOWN / PLAYING / RESULT / REMATCH
+        self.ready = {1: False, 2: False}
+        self.hp = {1: MAX_HP, 2: MAX_HP}
+        self.winner = None
+        self.start_at = None   # host's monotonic clock, GO happens here
+        self.play_started_at = None
+        self.result_at = None
+        self.seen_shots = set()
 
-    def receive_hit(self):
+    def _advance(self, now):
+        if self.phase == "COUNTDOWN" and now >= self.start_at:
+            self.phase = "PLAYING"
+            self.play_started_at = self.start_at
+            print(f"GO! Round {self.round_id} has started.", flush=True)
+        elif self.phase == "RESULT" and now >= self.result_at + RESULT_SECONDS:
+            self.phase = "REMATCH"
+            print("PRESS BUTTON TO PLAY AGAIN", flush=True)
+
+    def _snapshot(self, now):
+        return {
+            "round": self.round_id,
+            "phase": self.phase,
+            "ready": {"1": self.ready[1], "2": self.ready[2]},
+            "hp": {"1": self.hp[1], "2": self.hp[2]},
+            "winner": self.winner,
+            "start_at": self.start_at,
+            "play_started_at": self.play_started_at,
+            "result_at": self.result_at,
+            "server_time": now,
+        }
+
+    def handle(self, request):
+        """Atomically handle READY, HIT or STATUS; return one snapshot.
+
+        Sending the same HIT id twice never deducts HP twice.
+        A HIT can only be processed for the current round while PLAYING.
+        """
         with self._lock:
-            # Afsluttede spil kan ikke fortsaette med at miste HP.
-            if self.hp > 0 and self.opponent_hp != 0:
-                self.hp -= 1
-                print(f"RAMT! Eget HP: {self.hp}/{MAX_HP}", flush=True)
-            return self.hp
+            now = self.clock()
+            self._advance(now)
+            action = request.get("action")
+            player = request.get("player")
+            if type(player) is not int or player not in (1, 2):
+                return self._snapshot(now)
 
-    def set_opponent_hp(self, value):
-        if not 0 <= value <= MAX_HP:
-            return
-        with self._lock:
-            self.opponent_hp = value
+            if action == "READY" and self.phase in ("LOBBY", "REMATCH"):
+                if not self.ready[player]:
+                    self.ready[player] = True
+                    print(f"PLAYER {player} READY", flush=True)
+                if self.ready[1] and self.ready[2]:
+                    if self.phase == "REMATCH":
+                        self.round_id += 1
+                    self.phase = "COUNTDOWN"
+                    self.hp = {1: MAX_HP, 2: MAX_HP}
+                    self.winner = None
+                    self.play_started_at = None
+                    self.result_at = None
+                    self.seen_shots.clear()
+                    self.start_at = now + ANNOUNCE_SECONDS + COUNTDOWN_SECONDS
+                    print("BOTH PLAYERS READY. Starting countdown...", flush=True)
 
-    def snapshot(self):
-        with self._lock:
-            return self.hp, self.opponent_hp
+            elif action == "HIT" and self.phase == "PLAYING":
+                if request.get("round") == self.round_id:
+                    shot_id = request.get("shot_id")
+                    if isinstance(shot_id, str) and 0 < len(shot_id) <= 64:
+                        key = (player, shot_id)
+                        if key not in self.seen_shots:
+                            self.seen_shots.add(key)
+                            other = 3 - player
+                            self.hp[other] = max(0, self.hp[other] - 1)
+                            print(f"PLAYER {other} HIT! HP: {self.hp[other]}/{MAX_HP}", flush=True)
+                            if self.hp[other] == 0:
+                                self.phase = "RESULT"
+                                self.result_at = now
+                                self.winner = player
+                                self.ready = {1: False, 2: False}
+                                print(f"PLAYER {player}: WINNER. PLAYER {other}: LOSER.", flush=True)
+            return self._snapshot(now)
 
-    def can_shoot(self):
-        hp, opponent_hp = self.snapshot()
-        return hp > 0 and opponent_hp != 0
 
-    def screen(self):
-        hp, opponent_hp = self.snapshot()
-        if hp == 0:
-            return "DEATH"
-        if opponent_hp == 0:
-            return "WINNER"
-        return f"HP:{hp}"
-
-
-class GameTCPHandler(socketserver.BaseRequestHandler):
+class GameTCPHandler(socketserver.StreamRequestHandler):
     def handle(self):
         self.request.settimeout(2)
         try:
-            packet = self.request.recv(64).decode("ascii").strip().upper()
-        except (OSError, UnicodeError):
+            packet = self.rfile.readline(1025)
+            if not packet or len(packet) > 1024:
+                return
+            request = json.loads(packet.decode("utf-8"))
+            if not isinstance(request, dict):
+                return
+            response = self.server.game.handle(request)
+            self.wfile.write((json.dumps(response) + "\n").encode("utf-8"))
+            self.wfile.flush()
+        except (OSError, ValueError, UnicodeError):
             return
-
-        game = self.server.game
-        if packet == "HIT":
-            remaining_hp = game.receive_hit()
-        elif packet == "STATUS":
-            remaining_hp = game.snapshot()[0]
-        else:
-            return
-
-        try:
-            self.request.sendall(f"HP {remaining_hp}\n".encode("ascii"))
-        except OSError:
-            pass
 
 
 class GameServer(socketserver.ThreadingTCPServer):
@@ -104,140 +195,344 @@ class GameServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
-def ask_peer(peer_ip, port, message):
-    """Send et skud eller forespoergsel og laes modstanderens HP.
+def request_host(host_ip, port, payload, timeout=1.2):
+    """Call the host and estimate the host monotonic clock offset.
 
-    Et TCP-kald er én besked. Vi genfremsender ikke et HIT automatisk,
-    saa et enkelt joysticktryk ikke traekker flere HP.
+    (start + end)/2 corrects for roughly half the network travel time.
+    Accurate on the same local LAN when network latency is small.
     """
-    try:
-        with socket.create_connection((peer_ip, port), timeout=1.5) as connection:
-            connection.settimeout(1.5)
-            connection.sendall((message + "\n").encode("ascii"))
-            answer = connection.recv(64).decode("ascii").strip()
-    except (OSError, UnicodeError) as error:
-        if message == "HIT":
-            print(f"Skud IKKE bekraeftet: {error}", flush=True)
+    started = time.monotonic()
+    with socket.create_connection((host_ip, port), timeout=timeout) as conn:
+        conn.settimeout(timeout)
+        conn.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        data = bytearray()
+        while b"\n" not in data and len(data) < 4096:
+            chunk = conn.recv(4096 - len(data))
+            if not chunk:
+                break
+            data.extend(chunk)
+    finished = time.monotonic()
+    if b"\n" not in data:
+        raise OSError("No complete response from host")
+    state = json.loads(data.split(b"\n", 1)[0].decode("utf-8"))
+    if not isinstance(state, dict) or "server_time" not in state:
+        raise ValueError("Invalid host response")
+    offset = state["server_time"] - (started + finished) / 2
+    return state, offset, finished - started
+
+
+class Link:
+    """Network interface. No network round trips are needed for Player 1."""
+
+    def __init__(self, game, player, peer=None, port=PORT):
+        self.game = game
+        self.player = player
+        self.peer = peer
+        self.port = port
+        self.last_state = None
+        self.offset = 0.0
+        self.best_rtt = float("inf")
+        self.last_contact = None
+        self.last_error = None
+
+    def send(self, action, shot_id=None, round_id=None):
+        command = {"action": action, "player": self.player}
+        if action == "HIT":
+            command.update({"shot_id": shot_id, "round": round_id})
+
+        if self.player == 1:
+            state = self.game.handle(command)
+            self.last_contact = time.monotonic()
+            self.last_state = state
+            return state
+
+        # READY is idempotent and HIT is deduplicated with shot_id,
+        # so a retry after an uncertain response cannot produce a second hit.
+        for attempt in range(2 if action in ("READY", "HIT") else 1):
+            try:
+                state, offset, rtt = request_host(self.peer, self.port, command)
+                if rtt <= self.best_rtt:
+                    self.offset, self.best_rtt = offset, rtt
+                self.last_state = state
+                self.last_contact = time.monotonic()
+                self.last_error = None
+                return state
+            except (OSError, ValueError, UnicodeError) as exc:
+                self.last_error = str(exc)
+                if attempt == 0 and action in ("READY", "HIT"):
+                    time.sleep(0.10)
         return None
 
-    parts = answer.split()
-    if len(parts) != 2 or parts[0] != "HP":
-        return None
-    try:
-        value = int(parts[1])
-    except ValueError:
-        return None
-    return value if 0 <= value <= MAX_HP else None
+    def get_state(self):
+        if self.player == 1:
+            return self.send("STATUS")
+        return self.send("STATUS")
+
+    def host_time(self):
+        return time.monotonic() + self.offset
 
 
-def draw_hp(sense, hp):
-    """Vis 10-1 HP som fast tal (ikke scrollende tekst)."""
-    color = (0, 255, 0) if hp > 5 else (255, 160, 0) if hp > 2 else (255, 0, 0)
+
+def digit_pixels(number, color):
+    """Render integer 0..10 in the same fixed 3x5 font as the original code."""
     pixels = [(0, 0, 0)] * 64
-    digits = str(hp)
-    width = 3 * len(digits) + (len(digits) - 1)
+    digits = str(number)
+    width = 4 * len(digits) - 1
     start_x = (8 - width) // 2
-
     for index, digit in enumerate(digits):
         for y, row in enumerate(DIGITS[digit]):
-            for x, on in enumerate(row):
-                if on == "1":
+            for x, bit in enumerate(row):
+                if bit == "1":
                     pixels[(y + 1) * 8 + start_x + index * 4 + x] = color
-    sense.set_pixels(pixels)
+    return pixels
+
+
+def text_columns(text):
+    """8 blank columns + text glyph columns + 8 blank columns for scrolling."""
+    cols = [[0] * 5 for _ in range(8)]
+    for char in text.upper():
+        glyph = FONT.get(char, FONT[" "])
+        for x in range(3):
+            cols.append([int(glyph[y][x]) for y in range(5)])
+        cols.append([0] * 5)
+    cols.extend([[0] * 5 for _ in range(8)])
+    return cols
+
+
+def text_pixels(text, color, position=0):
+    """Display up to 2 glyphs or an arbitrary scrolling substring."""
+    columns = text_columns(text)
+    pixels = [(0, 0, 0)] * 64
+    for x in range(8):
+        idx = position + x
+        if 0 <= idx < len(columns):
+            for y, on in enumerate(columns[idx]):
+                if on:
+                    pixels[(y + 1) * 8 + x] = color
+    return pixels
+
+
+def centered_text_pixels(text, color):
+    """A 2-character text fits in a 3x5 font (e.g. GO)."""
+    pixels = [(0, 0, 0)] * 64
+    start = (8 - (4 * len(text) - 1)) // 2
+    for index, char in enumerate(text):
+        glyph = FONT[char]
+        for y, row in enumerate(glyph):
+            for x, bit in enumerate(row):
+                if bit == "1":
+                    pixels[(y + 1) * 8 + start + index * 4 + x] = color
+    return pixels
+
+
+class MatrixDisplay:
+    """Nonblocking LED matrix output: redraw only when its frame changes."""
+
+    def __init__(self, sense):
+        self.sense = sense
+        self.last_frame = None
+        self.text = None
+        self.scroll_started = None
+
+    def scroll(self, text, color, now, once=False):
+        token = (text, color, once)
+        if token != self.text:
+            self.text = token
+            self.scroll_started = now
+        cols = text_columns(text)
+        elapsed_frames = max(0, int((now - self.scroll_started) / 0.07))
+        if once:
+            position = min(elapsed_frames, len(cols) - 8)
+        else:
+            position = elapsed_frames % (len(cols) - 7)
+        return text_pixels(text, color, position)
+
+    def render(self, state, host_now, local_player):
+        phase = state["phase"]
+        ready = state["ready"]
+        enemy = 3 - local_player
+        my_ready = ready[str(local_player)]
+        enemy_ready = ready[str(enemy)]
+        now = time.monotonic()
+        cyan = (0, 180, 255)
+        green = (0, 255, 0)
+        red = (255, 0, 0)
+
+        if phase == "LOBBY":
+            if my_ready:
+                pixels = self.scroll(f"PLAYER {local_player} READY", green, now)
+            else:
+                pixels = self.scroll("NOT READY PRESS BUTTON TO READY UP", red, now)
+
+        elif phase == "COUNTDOWN":
+            remaining = state["start_at"] - host_now
+            if remaining > COUNTDOWN_SECONDS:
+                pixels = self.scroll("PLAYER 1 READY PLAYER 2 READY", green, now)
+            else:
+                self.text = None
+                countdown = max(1, math.ceil(max(0.0, remaining)))
+                pixels = digit_pixels(countdown, (255, 180, 0))
+
+        elif phase == "PLAYING":
+            self.text = None
+            if host_now - state["play_started_at"] < GO_DISPLAY_SECONDS:
+                pixels = centered_text_pixels("GO", green)
+            else:
+                hp = state["hp"][str(local_player)]
+                colour = green if hp > 5 else (255, 160, 0) if hp > 2 else red
+                pixels = digit_pixels(hp, colour)
+
+        elif phase == "RESULT":
+            result = "WINNER" if state["winner"] == local_player else "LOSER"
+            colour = green if state["winner"] == local_player else red
+            # Use server time so both Pi's show the full result phase,
+            # but keep scrolling nonblocking so joystick events are processed.
+            pixels = self.scroll(result, colour, now, once=True)
+
+        elif phase == "REMATCH":
+            if my_ready:
+                pixels = self.scroll(f"PLAYER {local_player} READY", green, now)
+            else:
+                pixels = self.scroll("PRESS BUTTON TO PLAY AGAIN", (255, 180, 0), now)
+        else:
+            pixels = [(0, 0, 0)] * 64
+
+        if pixels != self.last_frame:
+            self.sense.set_pixels(pixels)
+            self.last_frame = pixels
+
+
+class EventPrinter:
+    """Print changes only; no continuous terminal spam during status polling."""
+
+    def __init__(self):
+        self.last = None
+
+    def update(self, state, local_player):
+        sample = (state["round"], state["phase"],
+                  state["ready"]["1"], state["ready"]["2"],
+                  state["hp"]["1"], state["hp"]["2"], state["winner"])
+        if sample == self.last:
+            return
+        prev = self.last
+        if prev is None:
+            print("PRESS BUTTON TO READY UP", flush=True)
+        if prev is None or sample[2:4] != prev[2:4]:
+            for p in (1, 2):
+                if state["ready"][str(p)]:
+                    print(f"PLAYER {p} READY", flush=True)
+        if prev is None or sample[1] != prev[1] or sample[0] != prev[0]:
+            if state["phase"] == "COUNTDOWN":
+                print("BOTH PLAYERS READY. COUNTDOWN: 3, 2, 1, GO!", flush=True)
+            elif state["phase"] == "PLAYING":
+                print("GO! SHOOT WITH THE JOYSTICK BUTTON.", flush=True)
+            elif state["phase"] == "RESULT":
+                result = "WINNER" if state["winner"] == local_player else "LOSER"
+                print(f"{result} - PLAYER {state['winner']} WINS!", flush=True)
+            elif state["phase"] == "REMATCH":
+                print("PRESS BUTTON TO PLAY AGAIN", flush=True)
+        if prev is None or (sample[4], sample[5]) != (prev[4], prev[5]):
+            print(f"PLAYER 1 HP: {state['hp']['1']}/{MAX_HP} | "
+                  f"PLAYER 2 HP: {state['hp']['2']}/{MAX_HP}", flush=True)
+        self.last = sample
 
 
 def run():
-    parser = argparse.ArgumentParser(description="Laser Battle Bots – 10 HP og netvaerksskud")
-    parser.add_argument("--peer", help="IP-adresse paa den ANDEN Raspberry Pi")
-    parser.add_argument("--port", type=int, default=PORT, help="TCP-port (standard 5005)")
+    parser = argparse.ArgumentParser(description="Laser Battle Bots | US9 + US10")
+    parser.add_argument("--player", type=int, choices=[1, 2], required=True,
+                        help="1 = host (Pi 1); 2 = client (Pi 2)")
+    parser.add_argument("--peer", help="Host Pi 1 IP address (required on Player 2)")
+    parser.add_argument("--port", type=int, default=PORT)
     args = parser.parse_args()
+    if args.player == 2 and not args.peer:
+        parser.error("Player 2 requires --peer with Player 1's IP address")
 
-    # Importeres foerst her, saa HP-logikken kan unit-testes uden Raspberry Pi.
+    # Hardware is imported only here so the logic can be tested on a PC.
     from sense_hat import SenseHat
     sense = SenseHat()
-    game = GameState()
-    stop_event = threading.Event()
+    sense.clear()
+    display = MatrixDisplay(sense)
+    game = GameState() if args.player == 1 else None
+    link = Link(game, args.player, peer=args.peer, port=args.port)
+    printer = EventPrinter()
     server = None
     server_thread = None
+    last_press = 0.0
+    next_poll = 0.0
+    next_warning = 0.0
 
-    if args.peer:
+    if args.player == 1:
         try:
             server = GameServer(("0.0.0.0", args.port), GameTCPHandler)
             server.game = game
             server_thread = threading.Thread(target=server.serve_forever, daemon=True)
             server_thread.start()
         except OSError as error:
-            print(f"Kunne ikke aabne TCP-port {args.port}: {error}")
+            print(f"ERROR: Cannot start server on port {args.port}: {error}")
             sense.clear()
             return
-
-        print(f"Modstander: {args.peer}:{args.port}")
-        print("Tryk joysticket IND for at SKYDE mod den anden Pi.")
-
-        # Holder modstanderens status opdateret, selv mellem skud.
-        def check_peer():
-            while not stop_event.is_set():
-                hp = ask_peer(args.peer, args.port, "STATUS")
-                if hp is not None:
-                    game.set_opponent_hp(hp)
-                stop_event.wait(1)
-
-        threading.Thread(target=check_peer, daemon=True).start()
+        print(f"PLAYER 1 (HOST). LISTENING ON PORT {args.port}")
     else:
-        print("DEMO: Joystick MIDT = egen Pi -1 HP, OP = simuler WINNER.")
-
-    previous_screen = None
-    last_press = 0.0
-    print("Stop med Ctrl+C.")
+        print(f"PLAYER 2 (CLIENT). CONNECTING TO {args.peer}:{args.port}")
+    print("Joystick middle button: READY / SHOOT / PLAY AGAIN.")
+    print("Stop with Ctrl+C.")
 
     try:
         while True:
+            now = time.monotonic()
+            if now >= next_poll:
+                state = link.get_state()
+                if state is not None:
+                    printer.update(state, args.player)
+                elif now >= next_warning:
+                    print("WAITING FOR HOST CONNECTION...", flush=True)
+                    next_warning = now + 4.0
+                next_poll = now + POLL_SECONDS
+
+            state = link.last_state
+            # Read joystick independent of any scrolling messages.
             for event in sense.stick.get_events():
-                if event.action != "pressed" or not game.can_shoot():
+                if event.action != "pressed" or event.direction != "middle":
                     continue
-
-                if event.direction == "middle":
-                    # Kort debounce: et fysisk tryk skal give ét skud.
-                    now = time.monotonic()
-                    if now - last_press < 0.25:
-                        continue
-                    last_press = now
-
-                    if args.peer:
-                        remaining = ask_peer(args.peer, args.port, "HIT")
-                        if remaining is not None:
-                            game.set_opponent_hp(remaining)
-                            print(f"SKUD sendt! Modstanderens HP: {remaining}/{MAX_HP}")
+                if now - last_press < DEBOUNCE_SECONDS:
+                    continue
+                last_press = now
+                if state is None:
+                    print("WAITING FOR HOST CONNECTION...", flush=True)
+                    continue
+                phase = state["phase"]
+                if phase in ("LOBBY", "REMATCH"):
+                    if not state["ready"][str(args.player)]:
+                        updated = link.send("READY")
+                        if updated is not None:
+                            printer.update(updated, args.player)
                         else:
-                            print("Ingen bekraeftelse fra den anden Pi – tjek netvaerket.")
-                    else:
-                        game.receive_hit()
+                            print("READY NOT CONFIRMED – CHECK THE CONNECTION.", flush=True)
+                elif phase == "PLAYING":
+                    if state["hp"][str(args.player)] > 0:
+                        unique_id = uuid.uuid4().hex
+                        updated = link.send("HIT", shot_id=unique_id, round_id=state["round"])
+                        if updated is not None:
+                            printer.update(updated, args.player)
+                        else:
+                            print("SHOT NOT CONFIRMED – CHECK THE CONNECTION.", flush=True)
 
-                elif event.direction == "up" and not args.peer:
-                    game.set_opponent_hp(0)
-                    print("Demo: Modstanderen har 0 HP")
-
-            screen = game.screen()
-            if screen != previous_screen:
-                if screen == "DEATH":
-                    print("DEATH – du har tabt")
-                    sense.show_message("DEATH", scroll_speed=0.065,
-                                       text_colour=(255, 0, 0))
-                    sense.show_letter("D", text_colour=(255, 0, 0))
-                elif screen == "WINNER":
-                    print("WINNER – du har vundet!")
-                    sense.show_message("WINNER", scroll_speed=0.065,
-                                       text_colour=(0, 255, 0))
-                    sense.show_letter("W", text_colour=(0, 255, 0))
+            state = link.last_state
+            # Show last known state; after sustained disconnection, indicate it
+            # instead of silently pretending two Pi's are still connected.
+            if state is not None:
+                if args.player == 2 and (link.last_contact is None or
+                                          now - link.last_contact > 3.0):
+                    pixels = display.scroll("CONNECTION LOST", (255, 0, 0), now)
+                    if pixels != display.last_frame:
+                        sense.set_pixels(pixels)
+                        display.last_frame = pixels
                 else:
-                    draw_hp(sense, game.snapshot()[0])
-                previous_screen = screen
-
-            time.sleep(0.05)
+                    display.render(state, link.host_time(), args.player)
+            time.sleep(0.03)
     except KeyboardInterrupt:
-        print("Spillet stoppet")
+        print("GAME STOPPED")
     finally:
-        stop_event.set()
         if server is not None:
             server.shutdown()
             server.server_close()
