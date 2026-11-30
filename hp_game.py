@@ -8,6 +8,9 @@ Player 1 (192.168.14.51):
 Player 2 (192.168.14.53):
     python3 hp_game.py --player 2 --peer 192.168.14.51
 
+Send live HP to the website (only Player 1 talks to the API):
+    python3 hp_game.py --player 1 --api http://<API-PC-IP>:5187/api
+
 Any joystick press (middle / up / down / left / right):
     Lobby: READY (both must ready up)
     Playing: shoot other player (-1 HP on opponent)
@@ -29,6 +32,8 @@ import socket
 import socketserver
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 MAX_HP = 10
@@ -39,6 +44,8 @@ GO_DISPLAY_SECONDS = 0.9
 RESULT_SECONDS = 3.2      # Enough time for WINNER/LOSER to scroll once
 POLL_SECONDS = 0.20
 DEBOUNCE_SECONDS = 0.30
+API_HEARTBEAT_SECONDS = 1.0  # Resend unchanged state, so a new web match picks it up
+API_TIMEOUT_SECONDS = 1.0
 
 DIGITS = {
     "0": ("111", "101", "101", "101", "111"),
@@ -277,6 +284,92 @@ class Link:
 
 
 
+class ApiReporter:
+    """Sends the host's game state to RCLasertag-api (POST /matches/active/state).
+
+    Runs on its own thread: a slow or offline API can never block the game.
+    Only the newest state is kept, so the API never receives an old HP value
+    after a newer one. Unchanged state is resent every API_HEARTBEAT_SECONDS.
+    """
+
+    def __init__(self, api_url, post=None):
+        self.url = api_url.rstrip("/") + "/matches/active/state"
+        self.post = post or self._post_json
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._latest = None
+        self._last_sent = None
+        self._next_heartbeat = 0.0
+        self.online = None   # None = unknown, True/False = last result
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    @staticmethod
+    def to_payload(state):
+        return {
+            "round": state["round"],
+            "phase": state["phase"],
+            "hp1": state["hp"]["1"],
+            "hp2": state["hp"]["2"],
+            "winner": state["winner"],
+            "maxHp": MAX_HP,
+        }
+
+    def start(self):
+        self._thread.start()
+        return self
+
+    def stop(self):
+        self._stop.set()
+        self._wake.set()
+        self._thread.join(timeout=API_TIMEOUT_SECONDS + 0.5)
+
+    def update(self, state):
+        payload = self.to_payload(state)
+        with self._lock:
+            self._latest = payload
+        if payload != self._last_sent:
+            self._wake.set()
+
+    def _post_json(self, url, payload):
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=data, method="POST",
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=API_TIMEOUT_SECONDS) as resp:
+                return resp.status
+        except urllib.error.HTTPError as error:
+            return error.code   # 404 = no active match on the website; that is fine
+
+    def send_once(self, now=None):
+        """Send the newest state if it changed or the heartbeat is due."""
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            payload = self._latest
+        if payload is None:
+            return False
+        if payload == self._last_sent and now < self._next_heartbeat:
+            return False
+        try:
+            self.post(self.url, payload)
+            if self.online is not True:
+                print("API CONNECTED - LIVE HP IS SENT TO THE WEBSITE.", flush=True)
+            self.online = True
+            self._last_sent = payload
+        except (OSError, ValueError) as error:
+            if self.online is not False:
+                print(f"API NOT REACHABLE ({error}). THE GAME CONTINUES.", flush=True)
+            self.online = False
+        self._next_heartbeat = now + API_HEARTBEAT_SECONDS
+        return True
+
+    def _loop(self):
+        while not self._stop.is_set():
+            self.send_once()
+            self._wake.wait(0.25)
+            self._wake.clear()
+
+
 def digit_pixels(number, color):
     """Render integer 0..10 in the same fixed 3x5 font as the original code."""
     pixels = [(0, 0, 0)] * 64
@@ -485,11 +578,15 @@ def run():
     parser.add_argument("--port", type=int, default=PORT)
     parser.add_argument("--joystick-test", action="store_true",
                         help="Test joystick with red/green LEDs, no network")
+    parser.add_argument("--api", help="RCLasertag-api base URL, e.g. "
+                        "http://192.168.14.20:5187/api (Player 1 only)")
     args = parser.parse_args()
     if not args.joystick_test and args.player is None:
         parser.error("Choose --player 1 or --player 2 (or use --joystick-test)")
     if args.player == 2 and not args.peer:
         parser.error("Player 2 requires --peer with Player 1's IP address")
+    if args.api and args.player != 1:
+        parser.error("--api is only used on Player 1 (the host owns the game state)")
 
     # Hardware is imported only here so the logic can be tested on a PC.
     from sense_hat import SenseHat
@@ -501,6 +598,7 @@ def run():
     display = MatrixDisplay(sense)
     game = GameState() if args.player == 1 else None
     link = Link(game, args.player, peer=args.peer, port=args.port)
+    reporter = ApiReporter(args.api).start() if args.api else None
     printer = EventPrinter()
     server = None
     server_thread = None
@@ -520,6 +618,8 @@ def run():
             sense.clear()
             return
         print(f"PLAYER 1 (HOST). LISTENING ON PORT {args.port}")
+        if reporter is not None:
+            print(f"SENDING LIVE STATE TO {reporter.url}")
     else:
         print(f"PLAYER 2 (CLIENT). CONNECTING TO {args.peer}:{args.port}")
     print("ANY JOYSTICK PRESS = READY / SHOOT / PLAY AGAIN.")
@@ -549,6 +649,8 @@ def run():
                 result = link.get_state()
                 if result is not None:
                     printer.update(result, args.player)
+                    if reporter is not None:
+                        reporter.update(result)
                 next_poll = time.monotonic() + POLL_SECONDS
             stop_event.wait(0.03)
 
@@ -618,6 +720,8 @@ def run():
     finally:
         stop_event.set()
         worker.join(timeout=1.5)
+        if reporter is not None:
+            reporter.stop()
         if server is not None:
             server.shutdown()
             server.server_close()
