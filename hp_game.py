@@ -8,10 +8,13 @@ Player 1 (192.168.14.51):
 Player 2 (192.168.14.53):
     python3 hp_game.py --player 2 --peer 192.168.14.51
 
-Middle joystick button:
+Any joystick press (middle / up / down / left / right):
     Lobby: READY (both must ready up)
     Playing: shoot other player (-1 HP on opponent)
     After WINNER/LOSER finishes scrolling: READY for the next match
+
+Optional hardware diagnostic:
+    python3 hp_game.py --joystick-test
 
 The host sends countdown timing, so both clients show 3, 2, 1, GO
 using an estimated clock offset (no synchronized wall clocks needed).
@@ -21,6 +24,7 @@ Requires sense_hat on the Raspberry Pi; pure game/network logic is testable on P
 import argparse
 import json
 import math
+import queue
 import socket
 import socketserver
 import threading
@@ -29,12 +33,12 @@ import uuid
 
 MAX_HP = 10
 PORT = 5005
-ANNOUNCE_SECONDS = 1.2    # Brief READY acknowledgement before countdown
+ANNOUNCE_SECONDS = 5.0    # Allow each READY message to scroll fully before countdown
 COUNTDOWN_SECONDS = 3.0
 GO_DISPLAY_SECONDS = 0.9
 RESULT_SECONDS = 3.2      # Enough time for WINNER/LOSER to scroll once
 POLL_SECONDS = 0.20
-DEBOUNCE_SECONDS = 0.25
+DEBOUNCE_SECONDS = 0.30
 
 DIGITS = {
     "0": ("111", "101", "101", "101", "111"),
@@ -437,13 +441,53 @@ class EventPrinter:
         self.last = sample
 
 
+def joystick_is_pressed(event):
+    """Sense HAT button or joystick direction pressed (not held/released).
+
+    All five joystick directions work as the action button, so a sideways
+    nudge also works when the physical center button is hard to press.
+    A short debounce in the main loop prevents rapid repeat shots.
+    """
+    return (getattr(event, "action", None) == "pressed" and
+            getattr(event, "direction", None) in
+            ("middle", "up", "down", "left", "right"))
+
+
+def run_joystick_test(sense):
+    """Hardware-only diagnostic: no second Pi or network required."""
+    sense.clear(255, 0, 0)
+    sense.stick.get_events()  # Discard presses left from an earlier process.
+    print("JOYSTICK TEST - PRESS THE SMALL METAL JOYSTICK", flush=True)
+    print("RED = waiting, GREEN = center press, ORANGE = direction press", flush=True)
+    try:
+        while True:
+            for event in sense.stick.get_events():
+                print(f"JOYSTICK: {event.direction} / {event.action}", flush=True)
+                if joystick_is_pressed(event):
+                    if event.direction == "middle":
+                        print("CENTER BUTTON WORKS!", flush=True)
+                        sense.clear(0, 255, 0)
+                    else:
+                        print("JOYSTICK DIRECTION WORKS!", flush=True)
+                        sense.clear(255, 165, 0)
+            time.sleep(0.03)
+    except KeyboardInterrupt:
+        print("TEST STOPPED", flush=True)
+    finally:
+        sense.clear()
+
+
 def run():
     parser = argparse.ArgumentParser(description="Laser Battle Bots | US9 + US10")
-    parser.add_argument("--player", type=int, choices=[1, 2], required=True,
+    parser.add_argument("--player", type=int, choices=[1, 2],
                         help="1 = host (Pi 1); 2 = client (Pi 2)")
     parser.add_argument("--peer", help="Host Pi 1 IP address (required on Player 2)")
     parser.add_argument("--port", type=int, default=PORT)
+    parser.add_argument("--joystick-test", action="store_true",
+                        help="Test joystick with red/green LEDs, no network")
     args = parser.parse_args()
+    if not args.joystick_test and args.player is None:
+        parser.error("Choose --player 1 or --player 2 (or use --joystick-test)")
     if args.player == 2 and not args.peer:
         parser.error("Player 2 requires --peer with Player 1's IP address")
 
@@ -451,14 +495,18 @@ def run():
     from sense_hat import SenseHat
     sense = SenseHat()
     sense.clear()
+    if args.joystick_test:
+        run_joystick_test(sense)
+        return
     display = MatrixDisplay(sense)
     game = GameState() if args.player == 1 else None
     link = Link(game, args.player, peer=args.peer, port=args.port)
     printer = EventPrinter()
     server = None
     server_thread = None
+    stop_event = threading.Event()
+    commands = queue.Queue(maxsize=32)
     last_press = 0.0
-    next_poll = 0.0
     next_warning = 0.0
 
     if args.player == 1:
@@ -474,52 +522,77 @@ def run():
         print(f"PLAYER 1 (HOST). LISTENING ON PORT {args.port}")
     else:
         print(f"PLAYER 2 (CLIENT). CONNECTING TO {args.peer}:{args.port}")
-    print("Joystick middle button: READY / SHOOT / PLAY AGAIN.")
+    print("ANY JOYSTICK PRESS = READY / SHOOT / PLAY AGAIN.")
+    print("To test joystick independently: python3 hp_game.py --joystick-test")
     print("Stop with Ctrl+C.")
+
+    # IMPORTANT: all network calls run on a worker thread. A broken or slow
+    # connection cannot block reading the physical joystick or LED scrolling.
+    def network_worker():
+        next_poll = 0.0
+        while not stop_event.is_set():
+            command = None
+            try:
+                command = commands.get_nowait()
+            except queue.Empty:
+                pass
+            if command is not None:
+                action, shot_id, round_id = command
+                result = link.send(action, shot_id=shot_id, round_id=round_id)
+                if result is not None:
+                    printer.update(result, args.player)
+                else:
+                    print(f"{action} NOT CONFIRMED - CHECK THE CONNECTION.", flush=True)
+                commands.task_done()
+            now_worker = time.monotonic()
+            if now_worker >= next_poll:
+                result = link.get_state()
+                if result is not None:
+                    printer.update(result, args.player)
+                next_poll = time.monotonic() + POLL_SECONDS
+            stop_event.wait(0.03)
+
+    worker = threading.Thread(target=network_worker, daemon=True)
+    worker.start()
 
     try:
         while True:
             now = time.monotonic()
-            if now >= next_poll:
-                state = link.get_state()
-                if state is not None:
-                    printer.update(state, args.player)
-                elif now >= next_warning:
-                    print("WAITING FOR HOST CONNECTION...", flush=True)
-                    next_warning = now + 4.0
-                next_poll = now + POLL_SECONDS
-
             state = link.last_state
-            # Read joystick independent of any scrolling messages.
+
+            # The joystick is read on EVERY main-loop iteration regardless
+            # of TCP latency or scrolling text, with immediate console logs.
             for event in sense.stick.get_events():
-                if event.action != "pressed" or event.direction != "middle":
+                if not joystick_is_pressed(event):
                     continue
                 if now - last_press < DEBOUNCE_SECONDS:
                     continue
                 last_press = now
+                print(f"JOYSTICK PRESSED: {event.direction.upper()}", flush=True)
+
+                state = link.last_state
                 if state is None:
-                    print("WAITING FOR HOST CONNECTION...", flush=True)
+                    print("WAITING FOR NETWORK CONNECTION. PRESS AGAIN WHEN CONNECTED.", flush=True)
                     continue
                 phase = state["phase"]
                 if phase in ("LOBBY", "REMATCH"):
                     if not state["ready"][str(args.player)]:
-                        updated = link.send("READY")
-                        if updated is not None:
-                            printer.update(updated, args.player)
-                        else:
-                            print("READY NOT CONFIRMED – CHECK THE CONNECTION.", flush=True)
+                        try:
+                            commands.put_nowait(("READY", None, None))
+                            print(f"PLAYER {args.player}: READY REQUEST SENT", flush=True)
+                        except queue.Full:
+                            print("NETWORK BUSY - PRESS AGAIN.", flush=True)
                 elif phase == "PLAYING":
                     if state["hp"][str(args.player)] > 0:
-                        unique_id = uuid.uuid4().hex
-                        updated = link.send("HIT", shot_id=unique_id, round_id=state["round"])
-                        if updated is not None:
-                            printer.update(updated, args.player)
-                        else:
-                            print("SHOT NOT CONFIRMED – CHECK THE CONNECTION.", flush=True)
+                        try:
+                            commands.put_nowait(("HIT", uuid.uuid4().hex, state["round"]))
+                            print(f"PLAYER {args.player}: SHOT REQUEST SENT", flush=True)
+                        except queue.Full:
+                            print("NETWORK BUSY - SHOT NOT QUEUED.", flush=True)
+                else:
+                    print("WAIT FOR COUNTDOWN / RESULT TO FINISH.", flush=True)
 
             state = link.last_state
-            # Show last known state; after sustained disconnection, indicate it
-            # instead of silently pretending two Pi's are still connected.
             if state is not None:
                 if args.player == 2 and (link.last_contact is None or
                                           now - link.last_contact > 3.0):
@@ -529,10 +602,22 @@ def run():
                         display.last_frame = pixels
                 else:
                     display.render(state, link.host_time(), args.player)
+            else:
+                pixels = display.scroll("WAITING FOR HOST" if args.player == 2
+                                        else "STARTING GAME", (255, 0, 0), now)
+                if pixels != display.last_frame:
+                    sense.set_pixels(pixels)
+                    display.last_frame = pixels
+                if args.player == 2 and now >= next_warning:
+                    print("WAITING FOR HOST CONNECTION...", flush=True)
+                    next_warning = now + 5.0
+
             time.sleep(0.03)
     except KeyboardInterrupt:
         print("GAME STOPPED")
     finally:
+        stop_event.set()
+        worker.join(timeout=1.5)
         if server is not None:
             server.shutdown()
             server.server_close()
