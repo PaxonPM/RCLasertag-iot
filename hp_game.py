@@ -462,16 +462,15 @@ def main():
                     and args.player not in last["ready"]
                 ):
                     ready_round = last["round"]
-            action = (
-                "SENSOR_HIT"
-                if pending
-                else "READY" if ready_round is not None else "STATUS"
-            )
-            request_round = (
-                pending[0]
-                if pending
-                else ready_round if ready_round is not None else None
-            )
+            if pending:
+                action = "SENSOR_HIT"
+                request_round = pending[0]
+            elif ready_round is not None:
+                action = "READY"
+                request_round = ready_round
+            else:
+                action = "STATUS"
+                request_round = None
             try:
                 state = send(
                     {
