@@ -378,6 +378,16 @@ def show(device, text):
             start += len(glyph.split("/")[0]) + 1
 
 
+def make_detector(args, base, variation):
+    return Detector(
+        base,
+        args.threshold,
+        variation,
+        args.red_percent / 100,
+        args.confirmations,
+    )
+
+
 def main():
     args = parse_args()
     sensor = Sensor()
@@ -395,17 +405,7 @@ def main():
 
             show(device, "K")
         base, variation = calibrate(sensor)
-
-        def new_detector():
-            return Detector(
-                base,
-                args.threshold,
-                variation,
-                args.red_percent / 100,
-                args.confirmations,
-            )
-
-        detector = new_detector()
+        detector = make_detector(args, base, variation)
         print("Effective red threshold Hz:", round(detector.threshold), flush=True)
         if args.sensor_test:
             while True:
@@ -474,7 +474,7 @@ def main():
                 if light is not None:
                     light.off()
                 print("Connection unavailable; retrying", flush=True)
-                detector = new_detector()
+                detector = make_detector(args, base, variation)
                 time.sleep(1)
                 continue
             if reporter is not None:
@@ -506,7 +506,7 @@ def main():
                     pending = (state["round"], uuid.uuid4().hex)
                     print("SENSOR HIT - own HP decreases", flush=True)
             else:
-                detector = new_detector()
+                detector = make_detector(args, base, variation)
                 time.sleep(0.15)
     except KeyboardInterrupt:
         pass
