@@ -402,6 +402,17 @@ def run_sensor_test(sensor, detector):
         )
 
 
+def show_state(device, state, player):
+    if state["playing"]:
+        show(device, state["hp"][player - 1])
+    elif state["countdown"]:
+        show(device, state["countdown"])
+    elif state["winner"] and player not in state["ready"]:
+        show(device, "W" if state["winner"] == player else "L")
+    else:
+        show(device, player)
+
+
 def main():
     args = parse_args()
     sensor = Sensor()
@@ -487,14 +498,7 @@ def main():
                 light.value = bool(state["playing"])
             if state != last:
                 print(state, flush=True)
-                if state["playing"]:
-                    show(device, state["hp"][args.player - 1])
-                elif state["countdown"]:
-                    show(device, state["countdown"])
-                elif state["winner"] and args.player not in state["ready"]:
-                    show(device, "W" if state["winner"] == args.player else "L")
-                else:
-                    show(device, args.player)
+                show_state(device, state, args.player)
             if state["winner"] and shown_result != state["round"]:
                 shown_result = state["round"]
                 result = "WINNER" if state["winner"] == args.player else "LOSER"
