@@ -349,6 +349,28 @@ def parse_args():
     return args
 
 
+LETTERS = {
+    "K": "101/101/110/101/101",
+    "W": "10001/10001/10101/10101/01010",
+    "L": "100/100/100/100/111",
+}
+
+
+def show(device, text):
+    from luma.core.render import canvas
+
+    glyphs = [LETTERS[d] if d in LETTERS else DIGITS[int(d)] for d in str(text)]
+    width = sum(len(g.split("/")[0]) for g in glyphs) + len(glyphs) - 1
+    with canvas(device) as draw:
+        start = (8 - width) // 2
+        for glyph in glyphs:
+            for y, row in enumerate(glyph.split("/")):
+                for x, bit in enumerate(row):
+                    if bit == "1":
+                        draw.point((start + x, y + 1), fill="white")
+            start += len(glyph.split("/")[0]) + 1
+
+
 def main():
     args = parse_args()
     sensor = Sensor()
@@ -362,33 +384,13 @@ def main():
             from gpiozero import Button
             from luma.core.interface.serial import spi, noop
             from luma.led_matrix.device import max7219
-            from luma.core.render import canvas
 
             device = max7219(
                 spi(port=0, device=0, gpio=noop()), cascaded=1, rotate=args.rotate
             )
             device.contrast(16)
 
-            def number(n):
-                letters = {
-                    "K": "101/101/110/101/101",
-                    "W": "10001/10001/10101/10101/01010",
-                    "L": "100/100/100/100/111",
-                }
-                glyphs = [
-                    letters[d] if d in letters else DIGITS[int(d)] for d in str(n)
-                ]
-                width = sum(len(g.split("/")[0]) for g in glyphs) + len(glyphs) - 1
-                with canvas(device) as draw:
-                    start = (8 - width) // 2
-                    for glyph in glyphs:
-                        for y, row in enumerate(glyph.split("/")):
-                            for x, bit in enumerate(row):
-                                if bit == "1":
-                                    draw.point((start + x, y + 1), fill="white")
-                        start += len(glyph.split("/")[0]) + 1
-
-            number("K")
+            show(device, "K")
         base, variation = calibrate(sensor)
 
         def new_detector():
@@ -427,7 +429,7 @@ def main():
                 reporter = ApiReporter(args.api)
         else:
             send = lambda msg: remote(args.peer, args.port, msg)
-        number(args.player)
+        show(device, args.player)
         print("Press button to READY. Both players must be ready.", flush=True)
         last = None
         pending = None
@@ -479,13 +481,13 @@ def main():
             if state != last:
                 print(state, flush=True)
                 if state["playing"]:
-                    number(state["hp"][args.player - 1])
+                    show(device, state["hp"][args.player - 1])
                 elif state["countdown"]:
-                    number(state["countdown"])
+                    show(device, state["countdown"])
                 elif state["winner"] and args.player not in state["ready"]:
-                    number("W" if state["winner"] == args.player else "L")
+                    show(device, "W" if state["winner"] == args.player else "L")
                 else:
-                    number(args.player)
+                    show(device, args.player)
             if state["winner"] and shown_result != state["round"]:
                 shown_result = state["round"]
                 result = "WINNER" if state["winner"] == args.player else "LOSER"
