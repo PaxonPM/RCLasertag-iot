@@ -309,46 +309,6 @@ DIGITS = [
     "111/101/111/001/111",
 ]
 
-
-def parse_args():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--player", type=int, choices=[1, 2])
-    parser.add_argument("--peer")
-    parser.add_argument("--api", help="Host only: API base URL ending in /api")
-    parser.add_argument("--port", type=int, default=5005)
-    parser.add_argument("--rotate", type=int, choices=range(4), default=0)
-    parser.add_argument("--sensor-test", action="store_true")
-    parser.add_argument(
-        "--threshold",
-        type=float,
-        default=150,
-        help="Minimum absolute red increase in Hz",
-    )
-    parser.add_argument(
-        "--red-percent",
-        type=float,
-        default=25,
-        help="Minimum relative red increase in percent",
-    )
-    parser.add_argument("--confirmations", type=int, default=2, choices=[1, 2, 3])
-    parser.add_argument(
-        "--light",
-        action="store_true",
-        help="Enable GPIO4 for a verified eye-safe light source "
-        "via a suitable active-high driver",
-    )
-    args = parser.parse_args()
-    if args.threshold <= 0 or not 0 < args.red_percent <= 100:
-        parser.error("threshold must be positive; red-percent must be in (0,100]")
-    if not args.sensor_test and (
-        not args.player or (args.player == 2 and not args.peer)
-    ):
-        parser.error("Use --player 1 or --player 2 --peer HOST")
-    if args.api and (args.player != 1 or args.sensor_test):
-        parser.error("--api is only for Player 1 in game mode")
-    return args
-
-
 LETTERS = {
     "K": "101/101/110/101/101",
     "W": "10001/10001/10101/10101/01010",
@@ -413,6 +373,45 @@ def show_state(device, state, player):
         show(device, player)
 
 
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--player", type=int, choices=[1, 2])
+    parser.add_argument("--peer")
+    parser.add_argument("--api", help="Host only: API base URL ending in /api")
+    parser.add_argument("--port", type=int, default=5005)
+    parser.add_argument("--rotate", type=int, choices=range(4), default=0)
+    parser.add_argument("--sensor-test", action="store_true")
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=150,
+        help="Minimum absolute red increase in Hz",
+    )
+    parser.add_argument(
+        "--red-percent",
+        type=float,
+        default=25,
+        help="Minimum relative red increase in percent",
+    )
+    parser.add_argument("--confirmations", type=int, default=2, choices=[1, 2, 3])
+    parser.add_argument(
+        "--light",
+        action="store_true",
+        help="Enable GPIO4 for a verified eye-safe light source "
+        "via a suitable active-high driver",
+    )
+    args = parser.parse_args()
+    if args.threshold <= 0 or not 0 < args.red_percent <= 100:
+        parser.error("threshold must be positive; red-percent must be in (0,100]")
+    if not args.sensor_test and (
+        not args.player or (args.player == 2 and not args.peer)
+    ):
+        parser.error("Use --player 1 or --player 2 --peer HOST")
+    if args.api and (args.player != 1 or args.sensor_test):
+        parser.error("--api is only for Player 1 in game mode")
+    return args
+
+
 def main():
     args = parse_args()
     sensor = Sensor()
@@ -427,7 +426,6 @@ def main():
 
             device = create_display(args.rotate)
             device.contrast(16)
-
             show(device, "K")
         base, variation = calibrate(sensor)
         detector = make_detector(args, base, variation)
