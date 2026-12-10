@@ -388,6 +388,20 @@ def make_detector(args, base, variation):
     )
 
 
+def run_sensor_test(sensor, detector):
+    while True:
+        rgb = sensor.read()
+        hit, red = detector.update(rgb)
+        print(
+            "R/G/B Hz:",
+            [round(v) for v in rgb],
+            "red:",
+            red,
+            "HIT" if hit else "",
+            flush=True,
+        )
+
+
 def main():
     args = parse_args()
     sensor = Sensor()
@@ -408,17 +422,7 @@ def main():
         detector = make_detector(args, base, variation)
         print("Effective red threshold Hz:", round(detector.threshold), flush=True)
         if args.sensor_test:
-            while True:
-                rgb = sensor.read()
-                hit, red = detector.update(rgb)
-                print(
-                    "R/G/B Hz:",
-                    [round(v) for v in rgb],
-                    "red:",
-                    red,
-                    "HIT" if hit else "",
-                    flush=True,
-                )
+            run_sensor_test(sensor, detector)
         button = Button(17, pull_up=True, bounce_time=0.1)
         ready = threading.Event()
         button.when_pressed = ready.set
