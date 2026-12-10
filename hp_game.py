@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
-"""Two-Pi optical game.
+"""Lasertag-spil med to Pi'er.
 
-Optional GPIO4 control for a verified eye-safe light source via a suitable driver.
+Hver bil har en Pi med en farvesensor, en knap og et LED-display.
+Spiller 1 er vært: den holder styr på point og sender dem til API'en.
+Spiller 2 sender sine knaptryk og træffere til Spiller 1 over det lokale netværk.
+
+En runde: begge trykker på knappen -> 3 sekunders nedtælling -> spil, til en har 0 HP.
+Hver Pi registrerer træffere på sin egen bil, så en træffer sænker dens eget HP.
+
 """
 
 import argparse
@@ -17,8 +23,13 @@ import urllib.request
 import uuid
 from statistics import median
 
+# Hertil sender Spiller 1 kampens resultater, medmindre en anden adresse angives med --api
+API_URL = "https://rclasertag-api-pm1313-anbmfvbfh7cvdgd5.austriaeast-01.azurewebsites.net/api"
+
 
 class Game:
+    """Regler og point. Kun Spiller 1 har den, og begge spillere sender beskeder til den."""
+
     def __init__(self):
         self.hp = [10, 10]
         self.round = 1
@@ -28,6 +39,7 @@ class Game:
         self.lock = threading.Lock()
 
     def handle(self, msg):
+        """Behandler READY, SENSOR_HIT eller STATUS fra en spiller og returnerer spillets tilstand."""
         with self.lock:
             p = msg.get("player")
             if type(p) is not int or p not in (1, 2):
@@ -50,6 +62,7 @@ class Game:
                 and not winner
             )
             if action == "SENSOR_HIT" and msg.get("round") == self.round and playing:
+                # Hver træffer har et unikt id, så en besked, der sendes to gange, kun tæller én gang
                 hit = msg.get("id")
                 if isinstance(hit, str) and hit and hit not in self.seen:
                     self.seen.add(hit)
@@ -76,7 +89,7 @@ class Game:
 
 
 class ApiReporter:
-    """Report host snapshots in a separate thread; never block GPIO or TCP."""
+    """Sender kampens tilstand til API'en i en egen tråd, så spillet aldrig venter på nettet."""
 
     def __init__(self, base):
         self.base = base.rstrip("/")
@@ -87,7 +100,8 @@ class ApiReporter:
         self.last = None
 
     def update(self, state):
-        # Only actual games are reported, not the idle/rematch screen.
+        """Lægger tilstanden i kø til afsendelse, hvis noget er ændret."""
+        # Kun rigtige runder sendes, ikke ventetiden før og efter.
         if not (state["playing"] or state["winner"] or state["countdown"]):
             return
         payload = {
@@ -115,6 +129,7 @@ class ApiReporter:
             return json.load(response)
 
     def run(self):
+        """Sender køen til den aktive kamp og prøver igen, til API'en bekræfter."""
         pending = None
         round_id = None
         match_id = None
@@ -169,15 +184,15 @@ class ApiReporter:
                     closed = True
                 pending = None
             except (OSError, ValueError) as exc:
-                # Do not let old playing snapshots block a newer result forever.
+                # En gammel tilstand må ikke blokere for et nyere resultat.
                 print("API: not confirmed:", exc, flush=True)
                 if (
                     isinstance(exc, urllib.error.HTTPError)
                     and exc.code == 404
                     and match_id is not None
                 ):
-                    # A final POST may have succeeded before its response was lost.
-                    # Never attach this round to another active match.
+                    # Det sidste kald kan være lykkedes, selv om svaret gik tabt.
+                    # Knyt aldrig runden til en anden aktiv kamp.
                     closed = True
                     pending = None
                 elif pending["phase"] == "PLAYING":
@@ -194,6 +209,8 @@ class ApiReporter:
 
 
 class Handler(socketserver.StreamRequestHandler):
+    """Modtager en JSON-besked fra Spiller 2 og svarer med spillets tilstand."""
+
     def handle(self):
         self.request.settimeout(2)
         try:
@@ -204,11 +221,14 @@ class Handler(socketserver.StreamRequestHandler):
 
 
 class Server(socketserver.ThreadingTCPServer):
+    """Kører på Spiller 1 og lytter efter Spiller 2."""
+
     allow_reuse_address = True
     daemon_threads = True
 
 
 def remote(host, port, msg):
+    """Bruges af Spiller 2: sender en besked til Spiller 1 og returnerer spillets tilstand."""
     with socket.create_connection((host, port), timeout=1) as sock:
         sock.settimeout(1)
         sock.sendall((json.dumps(msg) + "\n").encode())
@@ -217,6 +237,8 @@ def remote(host, port, msg):
 
 
 class Sensor:
+    """Farvesensor. Den angiver lys som en frekvens: mere lys giver højere Hz."""
+
     def __init__(self):
         from gpiozero import DigitalInputDevice, DigitalOutputDevice
 
@@ -238,6 +260,7 @@ class Sensor:
         return (self.count - before) / (time.monotonic() - start)
 
     def read(self):
+        """Måler rød, grøn og blå, én ad gangen."""
         return [self.frequency(0, 0), self.frequency(1, 1), self.frequency(0, 1)]
 
     def close(self):
@@ -247,6 +270,8 @@ class Sensor:
 
 
 class Detector:
+    """Afgør ud fra sensorens værdier, om bilen er ramt af rødt lys."""
+
     def __init__(self, base, threshold, variation=0, ratio=0.25, confirmations=2):
         self.base = base
         self.threshold = max(threshold, base[0] * ratio, variation * 6)
@@ -260,11 +285,13 @@ class Detector:
         now = time.monotonic() if now is None else now
         r, g, b = [x - y for x, y in zip(rgb, self.base)]
         rr, gg, bb = [d / max(ref, 100) for d, ref in zip((r, g, b), self.base)]
+        # Rød skal stige tydeligt og tydeligt mere end grøn og blå
         red = (
             r >= self.threshold
             and rr > 1.5 * max(gg, bb, 0)
             and rr - max(gg, bb, 0) >= 0.10
         )
+        # Lyset skal væk igen, før den næste træffer kan tælle
         if r < self.threshold * 0.5:
             self.clear += 1
             if self.clear >= 2:
@@ -285,6 +312,7 @@ class Detector:
 
 
 def calibrate(sensor):
+    """Måler det normale lys i rummet, som træffere sammenlignes med."""
     print("Calibrating for 5 seconds: keep red test light away from sensor", flush=True)
     samples = []
     end = time.monotonic() + 5
@@ -296,6 +324,7 @@ def calibrate(sensor):
     return base, variation
 
 
+# Tegn til 8x8-displayet. Hver del er en række, og 1 er en tændt prik.
 DIGITS = [
     "111/101/101/101/111",
     "010/110/010/010/111",
@@ -324,6 +353,7 @@ def create_display(rotate):
 
 
 def show(device, text):
+    """Viser et eller to tegn midt på displayet."""
     from luma.core.render import canvas
 
     glyphs = [LETTERS[d] if d in LETTERS else DIGITS[int(d)] for d in str(text)]
@@ -349,6 +379,7 @@ def make_detector(args, base, variation):
 
 
 def run_sensor_test(sensor, detector):
+    """Udskriver sensorens værdier uden at spille (--sensor-test)."""
     while True:
         rgb = sensor.read()
         hit, red = detector.update(rgb)
@@ -363,6 +394,7 @@ def run_sensor_test(sensor, detector):
 
 
 def show_state(device, state, player):
+    """Viser HP under spillet, nedtællingen, W eller L efter en runde eller spillerens nummer."""
     if state["playing"]:
         show(device, state["hp"][player - 1])
     elif state["countdown"]:
@@ -377,7 +409,7 @@ def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--player", type=int, choices=[1, 2])
     parser.add_argument("--peer")
-    parser.add_argument("--api", help="Host only: API base URL ending in /api")
+    parser.add_argument("--api", help="Host only: API base URL ending in /api (default: Azure, \"\" = no API)")
     parser.add_argument("--port", type=int, default=5005)
     parser.add_argument("--rotate", type=int, choices=range(4), default=0)
     parser.add_argument("--sensor-test", action="store_true")
@@ -409,10 +441,13 @@ def parse_args():
         parser.error("Use --player 1 or --player 2 --peer HOST")
     if args.api and (args.player != 1 or args.sensor_test):
         parser.error("--api is only for Player 1 in game mode")
+    if args.api is None and args.player == 1 and not args.sensor_test:
+        args.api = API_URL
     return args
 
 
 def main():
+    # 1. Gør hardwaren klar, og kalibrér sensoren
     args = parse_args()
     sensor = Sensor()
     device = button = server = light = reporter = None
@@ -435,6 +470,7 @@ def main():
         button = Button(17, pull_up=True, bounce_time=0.1)
         ready = threading.Event()
         button.when_pressed = ready.set
+        # 2. Spiller 1 kører selve spillet, Spiller 2 forbinder til Spiller 1
         if args.player == 1:
             game = Game()
             server = Server(("0.0.0.0", args.port), Handler)
@@ -451,6 +487,7 @@ def main():
         pending = None
         shown_result = None
         ready_round = None
+        # 3. Spillets løkke: send knaptryk eller træffer, få tilstanden tilbage, vis den, læs sensoren
         while True:
             if ready.is_set():
                 ready.clear()
@@ -516,6 +553,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        # 4. Sluk alt, når programmet stopper
         if light is not None:
             light.off()
             light.close()
