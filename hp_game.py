@@ -310,7 +310,7 @@ DIGITS = [
 ]
 
 
-def main():
+def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--player", type=int, choices=[1, 2])
     parser.add_argument("--peer")
@@ -346,6 +346,11 @@ def main():
         parser.error("Use --player 1 or --player 2 --peer HOST")
     if args.api and (args.player != 1 or args.sensor_test):
         parser.error("--api is only for Player 1 in game mode")
+    return args
+
+
+def main():
+    args = parse_args()
     sensor = Sensor()
     device = button = server = light = reporter = None
     try:
