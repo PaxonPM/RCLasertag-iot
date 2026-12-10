@@ -356,6 +356,13 @@ LETTERS = {
 }
 
 
+def create_display(rotate):
+    from luma.core.interface.serial import spi, noop
+    from luma.led_matrix.device import max7219
+
+    return max7219(spi(port=0, device=0, gpio=noop()), cascaded=1, rotate=rotate)
+
+
 def show(device, text):
     from luma.core.render import canvas
 
@@ -382,12 +389,8 @@ def main():
             light = DigitalOutputDevice(4, active_high=True, initial_value=False)
         if not args.sensor_test:
             from gpiozero import Button
-            from luma.core.interface.serial import spi, noop
-            from luma.led_matrix.device import max7219
 
-            device = max7219(
-                spi(port=0, device=0, gpio=noop()), cascaded=1, rotate=args.rotate
-            )
+            device = create_display(args.rotate)
             device.contrast(16)
 
             show(device, "K")
